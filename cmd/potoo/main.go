@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -134,18 +135,21 @@ func run() error {
 
 // rotateBackups borra backups potoo-YYYYMMDD.db con fecha > keepDays.
 // La fecha sale del NOMBRE (una restauración/copias no refrescan mtime).
+// La copia válida más reciente se conserva siempre, tenga la edad que tenga:
+// si el backup lleva días fallando, es la única que queda.
 func rotateBackups(dir string, keepDays int, log *slog.Logger) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -keepDays).Format("20060102")
+	var copies, expired []string
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(name, ".tmp") {
+		if strings.HasPrefix(name, "potoo-") && strings.HasSuffix(name, ".db.tmp") {
 			if err := os.Remove(filepath.Join(dir, name)); err == nil {
 				log.Info("tmp huérfano borrado", "file", name)
 			}
@@ -155,7 +159,31 @@ func rotateBackups(dir string, keepDays int, log *slog.Logger) {
 			continue
 		}
 		date := strings.TrimSuffix(strings.TrimPrefix(name, "potoo-"), ".db")
-		if len(date) != 8 || date >= cutoff {
+		if len(date) != 8 {
+			continue
+		}
+		copies = append(copies, name)
+		if date < cutoff {
+			expired = append(expired, name)
+		}
+	}
+	if len(expired) == 0 {
+		return
+	}
+	// ReadDir ordena por nombre, que aquí es por fecha.
+	last := ""
+	for _, name := range slices.Backward(copies) {
+		if store.VerifyBackup(filepath.Join(dir, name)) == nil {
+			last = name
+			break
+		}
+	}
+	if last == "" {
+		log.Warn("ninguna copia pasa la verificación: no se rota", "dir", dir)
+		return
+	}
+	for _, name := range expired {
+		if name == last {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, name)); err == nil {
@@ -212,7 +240,8 @@ func nightlyJob(ctx context.Context, cfg *config.Config, st *store.Store, log *s
 				log.Info("backup diario OK", "path", dest)
 			}
 			// Rotación INCONDICIONAL (aunque el backup falle: si no, el
-			// disco apretado realimenta el fallo), por fecha del nombre.
+			// disco apretado realimenta el fallo), por fecha del nombre. La
+			// última copia válida no se borra nunca.
 			rotateBackups(cfg.BackupDir, 14, log)
 		}
 		st.Optimize()

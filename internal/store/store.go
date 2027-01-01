@@ -422,23 +422,34 @@ func (s *Store) Backup(destPath string) error {
 		return fmt.Errorf("vacuum into: %w", err)
 	}
 	// Verificación de integridad del fichero resultante.
-	v, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", tmp))
-	if err != nil {
+	if err := VerifyBackup(tmp); err != nil {
 		_ = os.Remove(tmp)
 		return err
-	}
-	var ok string
-	qerr := v.QueryRow(`PRAGMA quick_check`).Scan(&ok)
-	_ = v.Close()
-	if qerr != nil || ok != "ok" {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("backup corrupto (quick_check=%q err=%v)", ok, qerr)
 	}
 	// Rename atómico: el destino solo existe completo.
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmp, destPath); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	return nil
+}
+
+// VerifyBackup comprueba que un fichero es una copia íntegra de Potoo. Un
+// fichero vacío pasa quick_check, por eso se mira además la tabla events.
+func VerifyBackup(path string) error {
+	v, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro&immutable=1", path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = v.Close() }()
+	var ok string
+	if err := v.QueryRow(`PRAGMA quick_check`).Scan(&ok); err != nil || ok != "ok" {
+		return fmt.Errorf("backup corrupto (quick_check=%q err=%v)", ok, err)
+	}
+	var n int
+	if err := v.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'events'`).Scan(&n); err != nil || n == 0 {
+		return fmt.Errorf("backup sin tabla events (err=%v)", err)
 	}
 	return nil
 }
