@@ -111,6 +111,15 @@ run() {
     fi
 }
 
+# Como run, pero también en --dry-run: solo para consultas que no cambian nada.
+query() {
+    if [ -n "$SUDO" ]; then
+        $SUDO "$@"
+    else
+        "$@"
+    fi
+}
+
 # =============================================================================
 # Limpieza garantizada (tempdir + trap).
 # OJO: el valor de retorno de este handler se convierte en el exit code del
@@ -617,11 +626,26 @@ install_binary() {
     fi
 }
 
+# Lee el fichero de entorno existente. Es 0600 de root, así que hace falta la
+# misma elevación que para escribirlo. Va antes de cambiar el binario: si no se
+# puede leer, se para sin dejar la actualización a medias.
+ENV_EXISTS=0
+ENV_CONTENT=""
+read_env() {
+    # shellcheck disable=SC2016 # $1 lo expande el sh elevado
+    ENV_EXISTS="$(query sh -c 'if [ -f "$1" ]; then echo 1; else echo 0; fi' sh "$ENV_PATH")" \
+        || fatal 1 "no se pudo comprobar si existe ${ENV_PATH}"
+    if [ "$ENV_EXISTS" = "1" ]; then
+        ENV_CONTENT="$(query cat "$ENV_PATH")" \
+            || fatal 1 "no se puede leer ${ENV_PATH}; no se ha cambiado nada. Revisa sus permisos y reejecuta."
+    fi
+}
+
 # Fichero de entorno: en upgrade NUNCA se sobreescribe (solo se COMPLETA con
 # el token si faltaba). El token generado se muestra UNA sola vez.
 write_env() {
-    if [ -f "$ENV_PATH" ]; then
-        if grep -q '^POTOO_ADMIN_TOKEN=' "$ENV_PATH"; then
+    if [ "$ENV_EXISTS" = "1" ]; then
+        if printf '%s\n' "$ENV_CONTENT" | grep -q '^POTOO_ADMIN_TOKEN='; then
             ok "env conservado: ${ENV_PATH} (token existente, no se re-imprime)"
         else
             ADMIN_TOKEN="$(gen_token)"
@@ -629,12 +653,15 @@ write_env() {
             if [ "$DRY_RUN" = "1" ]; then
                 info "[DRY-RUN] añadiría POTOO_ADMIN_TOKEN al env existente"
             else
-                printf 'POTOO_ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN" >> "$ENV_PATH"
+                # El salto inicial evita pegarse a una última línea sin él.
+                # shellcheck disable=SC2016 # $1 lo expande el sh elevado
+                printf '\nPOTOO_ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN" \
+                    | run sh -c 'cat >> "$1"' sh "$ENV_PATH"
                 warn "env existía sin POTOO_ADMIN_TOKEN: token generado y añadido"
             fi
             TOKEN_GENERATED=1
         fi
-        FINAL_ADDR="$(grep '^POTOO_ADDR=' "$ENV_PATH" | tail -n1 | cut -d= -f2-)"
+        FINAL_ADDR="$(printf '%s\n' "$ENV_CONTENT" | grep '^POTOO_ADDR=' | tail -n1 | cut -d= -f2-)"
         if [ -z "$FINAL_ADDR" ]; then FINAL_ADDR="127.0.0.1:${APP_PORT}"; fi
         return
     fi
@@ -893,6 +920,7 @@ main() {
     else
         download_and_verify
     fi
+    read_env
     create_system_user
     install_binary
     secure_dirs
