@@ -7,6 +7,7 @@ package pipes
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -138,14 +139,21 @@ func ParseParams(q url.Values, nowFunc func() time.Time) (Params, error) {
 
 	// Cap de rango (endurecimiento): series de años serían millones de
 	// buckets en RAM. Ghost pide como mucho 30 días.
+	// Con una sola fecha lo aplica kpiSeries: los demás pipes no generan serie.
 	if p.DateFrom != "" && p.DateTo != "" {
-		from := dayEpoch(p.DateFrom, loc)
-		to := dayEpoch(p.DateTo, loc)
-		if to >= from && (to-from)/86400 > 366 {
-			return p, fmt.Errorf("rango de fechas demasiado grande (máx 366 días)")
+		if err := checkRange(calendarDay(p.DateFrom), calendarDay(p.DateTo)); err != nil {
+			return p, err
 		}
 	}
 	return p, nil
+}
+
+// checkRange aplica el tope de días a un rango de calendarDay.
+func checkRange(from, to time.Time) error {
+	if to.Unix()-from.Unix() > 366*86400 {
+		return fmt.Errorf("rango de fechas demasiado grande (máx 366 días)")
+	}
+	return nil
 }
 
 // expandMemberStatus replica la expansión de filtered_sessions: 'paid' añade
@@ -169,31 +177,47 @@ func expandMemberStatus(in []string) []string {
 	return out
 }
 
-// dayEpoch devuelve el epoch UTC de la medianoche (en loc) de la fecha.
-func dayEpoch(date string, loc *time.Location) int64 {
-	t, _ := time.ParseInLocation("2006-01-02", date, loc)
-	return t.Unix()
+// calendarDay es una fecha sin hora ni zona, representada como su medianoche
+// UTC: ahí todos los días duran 24 h y AddDate nunca cae en un cambio de hora.
+func calendarDay(date string) time.Time {
+	t, _ := time.Parse("2006-01-02", date)
+	return t
 }
 
-// today devuelve el día (en loc) del "ahora" efectivo.
+// dayStart devuelve el epoch del primer instante (en loc) de un calendarDay.
+// No siempre es la medianoche: hay zonas que cambian de hora justo entonces, y
+// las 00:00 de ese día no existen o pasan dos veces.
+func dayStart(day time.Time, loc *time.Location) int64 {
+	base := day.Unix() - 15*3600 // ninguna zona va más de 14 h por delante
+	return base + int64(sort.Search(30*3600, func(i int) bool {
+		y, m, d := time.Unix(base+int64(i), 0).In(loc).Date()
+		return !time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Before(day)
+	}))
+}
+
+// today devuelve el día (en loc) del "ahora" efectivo, como calendarDay.
 func (p *Params) today() time.Time {
-	return time.Date(p.Now.In(p.Loc).Year(), p.Now.In(p.Loc).Month(), p.Now.In(p.Loc).Day(), 0, 0, 0, 0, p.Loc)
+	y, m, d := p.Now.In(p.Loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
 // hitWindow devuelve [from, to) para el stage hit-level de filtered_sessions:
 // defaults = últimos 7 días .. mañana (en loc), igual que el pipe.
 func (p *Params) hitWindow() (from, to int64) {
+	first, last := p.dayRange()
+	return dayStart(first, p.Loc), dayStart(last.AddDate(0, 0, 1), p.Loc)
+}
+
+// dayRange devuelve el primer y el último día del rango efectivo.
+func (p *Params) dayRange() (first, last time.Time) {
+	first, last = p.today().AddDate(0, 0, -7), p.today()
 	if p.DateFrom != "" {
-		from = dayEpoch(p.DateFrom, p.Loc)
-	} else {
-		from = p.today().AddDate(0, 0, -7).Unix()
+		first = calendarDay(p.DateFrom)
 	}
 	if p.DateTo != "" {
-		to = dayEpoch(p.DateTo, p.Loc) + 86400
-	} else {
-		to = p.today().AddDate(0, 0, 1).Unix()
+		last = calendarDay(p.DateTo)
 	}
-	return from, to
+	return first, last
 }
 
 // sessionWindow: mismo default que hitWindow pero sobre first_pageview.

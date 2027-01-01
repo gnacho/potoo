@@ -217,11 +217,11 @@ func (e *Engine) giftLinkVisits(p Params) ([]row, error) {
 	args := []any{p.SiteUUID}
 	if p.DateFrom != "" {
 		b.WriteString(" AND ts >= ?")
-		args = append(args, dayEpoch(p.DateFrom, p.Loc))
+		args = append(args, dayStart(calendarDay(p.DateFrom), p.Loc))
 	}
 	if p.DateTo != "" {
 		b.WriteString(" AND ts < ?")
-		args = append(args, dayEpoch(p.DateTo, p.Loc)+86400)
+		args = append(args, dayStart(calendarDay(p.DateTo).AddDate(0, 0, 1), p.Loc))
 	}
 	if p.PostUUID != "" {
 		b.WriteString(" AND post_uuid = ?")
@@ -375,27 +375,15 @@ func bucketKey(ts int64, loc *time.Location, hourly bool) string {
 // del pipe: start = date_from o hoy-7; end = date_to o hoy; horaria solo si
 // date_from == date_to (y hasta la hora en curso si el día es hoy).
 func (p *Params) kpiSeries() ([]string, error) {
-	start := p.today().AddDate(0, 0, -7)
-	if p.DateFrom != "" {
-		t, err := time.ParseInLocation("2006-01-02", p.DateFrom, p.Loc)
-		if err != nil {
-			return nil, err
-		}
-		start = t
-	}
-	end := p.today()
-	if p.DateTo != "" {
-		t, err := time.ParseInLocation("2006-01-02", p.DateTo, p.Loc)
-		if err != nil {
-			return nil, err
-		}
-		end = t
+	start, end := p.dayRange()
+	if err := checkRange(start, end); err != nil {
+		return nil, err
 	}
 
 	var keys []string
 	if p.SingleDay {
 		lastHour := 23
-		if sameDay(end, p.today(), p.Loc) {
+		if end.Equal(p.today()) {
 			h := p.Now.In(p.Loc).Hour()
 			lastHour = h
 		}
@@ -408,11 +396,6 @@ func (p *Params) kpiSeries() ([]string, error) {
 		keys = append(keys, d.Format("2006-01-02"))
 	}
 	return keys, nil
-}
-
-func sameDay(a, b time.Time, loc *time.Location) bool {
-	a, b = a.In(loc), b.In(loc)
-	return a.Year() == b.Year() && a.YearDay() == b.YearDay()
 }
 
 // truncate2 replica truncate(x, 2) de ClickHouse (trunca, NO redondea).
